@@ -288,10 +288,55 @@ col4.metric("Active Citizen Reports", len(reports_df))
 
 # --- MUNICIPAL ACTION & ALERT ENGINE ---
 if risk_score > 60:
+    st.markdown(
+        """
+        <style>
+        @keyframes flash-beacon {
+            0%   { background-color: #ff1e1e; box-shadow: 0 0 18px #ff1e1e; }
+            50%  { background-color: #7a0000; box-shadow: 0 0 4px #7a0000; }
+            100% { background-color: #ff1e1e; box-shadow: 0 0 18px #ff1e1e; }
+        }
+        .beacon-alert {
+            animation: flash-beacon 1s infinite;
+            color: white;
+            font-weight: bold;
+            text-align: center;
+            padding: 12px;
+            border-radius: 8px;
+            margin-bottom: 12px;
+            font-size: 18px;
+            letter-spacing: 0.5px;
+        }
+        </style>
+        <div class="beacon-alert">
+            CRITICAL RISK BEACON ACTIVE — DISPATCH REQUIRED
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     st.error(
         f"**DISPATCH REQUIRED ({risk_label} — Score: {risk_score}/100):** "
         f"Possible encroachment or inflow anomaly detected at **{lake['short_name']}**. "
         f"Recommended Action: Dispatch **{lake['agency']}** for field verification within 48 hours."
+    )
+    st.components.v1.html(
+        """
+        <script>
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "square";
+            osc.frequency.setValueAtTime(880, ctx.currentTime);
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.35);
+        } catch (e) {}
+        </script>
+        """,
+        height=0,
     )
 elif risk_score > 40:
     st.warning(
