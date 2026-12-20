@@ -336,6 +336,9 @@ if risk_score > 60:
         <button id="snd">🔊 Click to sound the alert</button>
         <script>
           let ctx = null;
+          let played = false;
+          const btn = document.getElementById("snd");
+
           function beep() {
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
@@ -347,20 +350,37 @@ if risk_score > 60:
             osc.start();
             osc.stop(ctx.currentTime + 0.3);
           }
-          document.getElementById("snd").onclick = function () {
+
+          function playAlert() {
+            if (played) return;
+            played = true;
+            let n = 0;
+            beep();
+            const t = setInterval(function () {
+              beep();
+              n += 1;
+              if (n >= 5) clearInterval(t);
+            }, 700);
+            btn.innerText = "🔊 ALERT SOUNDING";
+          }
+
+          // 1) Try to play automatically (works if the browser allows sound for this site)
+          try {
+            ctx = new (window.AudioContext || window.webkitAudioContext)();
+            ctx.resume();
+            setTimeout(function () {
+              if (ctx.state === "running") playAlert();
+            }, 400);
+          } catch (e) {}
+
+          // 2) Backup: clicking the button always works
+          btn.onclick = function () {
             try {
               ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
               ctx.resume();
-              let n = 0;
-              beep();
-              const t = setInterval(function () {
-                beep();
-                n += 1;
-                if (n >= 5) clearInterval(t);
-              }, 700);
-              this.innerText = "🔊 ALERT SOUNDING";
+              playAlert();
             } catch (e) {
-              this.innerText = "Sound not supported in this browser";
+              btn.innerText = "Sound not supported in this browser";
             }
           };
         </script>
