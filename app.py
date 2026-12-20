@@ -5,6 +5,7 @@ import folium
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
 st.set_page_config(page_title="JalDrishti - Urban Lake Monitor", layout="wide")
@@ -319,24 +320,52 @@ if risk_score > 60:
         f"Possible encroachment or inflow anomaly detected at **{lake['short_name']}**. "
         f"Recommended Action: Dispatch **{lake['agency']}** for field verification within 48 hours."
     )
-    st.components.v1.html(
+    # Browsers block sound that plays by itself. This button counts as a click,
+    # so the 880 Hz alert tone is allowed to play after it is pressed.
+    components.html(
         """
+        <style>
+          body { margin: 0; font-family: sans-serif; }
+          #snd {
+            width: 100%; padding: 12px 16px; font-size: 16px; font-weight: bold;
+            color: white; background: #b00000; border: none; border-radius: 8px;
+            cursor: pointer;
+          }
+          #snd:hover { background: #d00000; }
+        </style>
+        <button id="snd">🔊 Click to sound the alert</button>
         <script>
-        try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+          let ctx = null;
+          function beep() {
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
             osc.type = "square";
-            osc.frequency.setValueAtTime(880, ctx.currentTime);
-            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            osc.frequency.value = 880;
+            gain.gain.value = 0.25;
             osc.connect(gain);
             gain.connect(ctx.destination);
             osc.start();
-            osc.stop(ctx.currentTime + 0.35);
-        } catch (e) {}
+            osc.stop(ctx.currentTime + 0.3);
+          }
+          document.getElementById("snd").onclick = function () {
+            try {
+              ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+              ctx.resume();
+              let n = 0;
+              beep();
+              const t = setInterval(function () {
+                beep();
+                n += 1;
+                if (n >= 5) clearInterval(t);
+              }, 700);
+              this.innerText = "🔊 ALERT SOUNDING";
+            } catch (e) {
+              this.innerText = "Sound not supported in this browser";
+            }
+          };
         </script>
         """,
-        height=0,
+        height=60,
     )
 elif risk_score > 40:
     st.warning(
