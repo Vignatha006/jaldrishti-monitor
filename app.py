@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import json
 from datetime import datetime
 import folium
 import numpy as np
@@ -13,6 +14,11 @@ st.set_page_config(page_title="JalDrishti - Urban Lake Monitor", layout="wide")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SATELLITE_CSV = os.path.join(BASE_DIR, "sentinel2_durgam_cheruvu.csv")
 NDWI_IMG = os.path.join(BASE_DIR, "durgam_ndwi.png")
+BOUNDARY_FILES = {
+    "Durgam Cheruvu": os.path.join(BASE_DIR, "durgam_boundary.geojson"),
+    "Hussain Sagar": os.path.join(BASE_DIR, "hussain_sagar_boundary.geojson"),
+    "Osman Sagar": os.path.join(BASE_DIR, "osman_sagar_boundary.geojson"),
+}
 DB_PATH = os.path.join(BASE_DIR, "reports.db")
 PHOTOS_DIR = os.path.join(BASE_DIR, "report_photos")
 
@@ -435,15 +441,67 @@ with tab1:
     left, right = st.columns([2, 1])
     with left:
         st.subheader(f"{lake['short_name']} Geospatial Overview")
-        m = folium.Map(location=lake["coords"], zoom_start=lake["zoom"])
+        m = folium.Map(
+            location=lake["coords"],
+            zoom_start=lake["zoom"],
+            tiles="OpenStreetMap",
+        )
+
+        # Existing reference zone around the selected lake
         folium.Circle(
             location=lake["coords"],
             radius=lake["radius"],
             color="#0077b6",
             fill=True,
-            fill_opacity=0.2,
+            fill_opacity=0.08,
             popup=f"{lake['short_name']} Reference Zone ({lake['zone']})",
         ).add_to(m)
+
+        # --- OPENSTREETMAP LAKE BOUNDARY ---
+        # Mapped shoreline is a reference layer, separate from Sentinel-2 water spread.
+        boundary_path = BOUNDARY_FILES.get(lake["short_name"])
+
+        if boundary_path and os.path.exists(boundary_path):
+            try:
+                with open(boundary_path, "r", encoding="utf-8") as boundary_file:
+                    boundary_data = json.load(boundary_file)
+
+                # Normalize the lake name for Folium's tooltip.
+                # Some OSM relation GeoJSON stores the name under properties.tags.name.
+                for feature in boundary_data.get("features", []):
+                    properties = feature.setdefault("properties", {})
+                    tags = properties.get("tags", {})
+                    properties["name"] = properties.get("name") or tags.get(
+                        "name", lake["short_name"]
+                    )
+
+                folium.GeoJson(
+                    boundary_data,
+                    name=f"{lake['short_name']} mapped boundary (OpenStreetMap)",
+                    style_function=lambda feature: {
+                        "color": "#008C95",
+                        "weight": 3,
+                        "fillColor": "#00A6A6",
+                        "fillOpacity": 0.18,
+                    },
+                    highlight_function=lambda feature: {
+                        "weight": 5,
+                        "fillOpacity": 0.30,
+                    },
+                    tooltip=folium.GeoJsonTooltip(
+                        fields=["name"],
+                        aliases=["Mapped lake:"],
+                    ),
+                ).add_to(m)
+            except (OSError, ValueError, KeyError) as error:
+                st.warning(
+                    f"Could not load the {lake['short_name']} GeoJSON boundary: {error}"
+                )
+        else:
+            st.info(
+                f"Mapped boundary is not available for {lake['short_name']} yet. "
+                f"Expected file: {os.path.basename(boundary_path) if boundary_path else 'not configured'}"
+            )
 
         # Plot citizen report pins (always stored in SQLite)
         for _, r in reports_df.iterrows():
@@ -455,6 +513,21 @@ with tab1:
             ).add_to(m)
 
         st_folium(m, width=700, height=420, key=f"map_{lake['short_name']}")
+
+        # --- MAP LEGEND AND DATA SOURCES ---
+        st.markdown("### Map Legend")
+        legend_col1, legend_col2 = st.columns(2)
+        with legend_col1:
+            st.markdown("🟦 **Turquoise polygon** — OpenStreetMap mapped lake boundary")
+            st.markdown("🔵 **Blue circle** — Reference monitoring zone")
+        with legend_col2:
+            st.markdown("🔴 **Red marker** — Verified citizen report")
+            st.markdown("🟠 **Orange marker** — Pending citizen report")
+        st.caption(
+            "Data sources: Lake boundary — OpenStreetMap | "
+            "Water spread — Sentinel-2 NDWI | "
+            "Citizen observations — SQLite report database."
+        )
 
     with right:
         st.subheader("Submit Citizen Report")
