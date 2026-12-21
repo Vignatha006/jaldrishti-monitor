@@ -1,4 +1,5 @@
 import os
+import math
 import sqlite3
 import json
 from datetime import datetime
@@ -23,6 +24,17 @@ DB_PATH = os.path.join(BASE_DIR, "reports.db")
 PHOTOS_DIR = os.path.join(BASE_DIR, "report_photos")
 
 os.makedirs(PHOTOS_DIR, exist_ok=True)
+
+# --- RISK MODEL SETTINGS ---
+# Overall risk R = 0.30*S + 0.25*T + 0.20*W + 0.25*C   (each component is 0-100)
+RISK_WEIGHTS = {"S": 0.30, "T": 0.25, "W": 0.20, "C": 0.25}
+# Citizen-report risk (C) reaches 100 when the weighted report count reaches this value.
+# A verified report counts 1.0 and a pending report counts 0.25.
+REPORT_SATURATION = 4
+PENDING_WEIGHT = 0.25
+# A report must be within this multiple of the lake's reference radius to be accepted.
+MAX_REPORT_DISTANCE_FACTOR = 2.5
+UNASSIGNED_LAKE = "Unassigned (legacy)"
 
 # --- MULTI-LAKE REGISTRY ---
 LAKES = {
@@ -101,6 +113,27 @@ LAKES = {
 }
 
 
+def distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in metres between two lat/lon points."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = p2 - p1
+    dlmb = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def lake_for_point(lat: float, lon: float):
+    """Return the short name of the lake a point belongs to, or None if it is far from all of them."""
+    best_name, best_ratio = None, None
+    for info in LAKES.values():
+        d = distance_m(lat, lon, info["coords"][0], info["coords"][1])
+        ratio = d / info["radius"]
+        if ratio <= MAX_REPORT_DISTANCE_FACTOR and (best_ratio is None or ratio < best_ratio):
+            best_name, best_ratio = info["short_name"], ratio
+    return best_name
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -114,10 +147,25 @@ def init_db():
             lat REAL NOT NULL,
             lon REAL NOT NULL,
             status TEXT NOT NULL,
-            photo_path TEXT
+            photo_path TEXT,
+            lake TEXT
         )
         """
     )
+
+    # Migration: older databases have no lake column. Add it and tag each old report
+    # with the lake it is located at, so reports no longer leak across lakes.
+    columns = [row[1] for row in cur.execute("PRAGMA table_info(citizen_reports)").fetchall()]
+    if "lake" not in columns:
+        cur.execute("ALTER TABLE citizen_reports ADD COLUMN lake TEXT")
+    for report_id, rlat, rlon in cur.execute(
+        "SELECT id, lat, lon FROM citizen_reports WHERE lake IS NULL OR lake = ''"
+    ).fetchall():
+        cur.execute(
+            "UPDATE citizen_reports SET lake = ? WHERE id = ?",
+            (lake_for_point(rlat, rlon) or UNASSIGNED_LAKE, report_id),
+        )
+
     count = cur.execute("SELECT COUNT(*) FROM citizen_reports").fetchone()[0]
     if count == 0:
         seed_rows = [
@@ -129,6 +177,7 @@ def init_db():
                 78.3872,
                 "Verified",
                 "",
+                "Durgam Cheruvu",
             ),
             (
                 "2026-12-10 07:40",
@@ -138,13 +187,14 @@ def init_db():
                 78.3855,
                 "Pending Review",
                 "",
+                "Durgam Cheruvu",
             ),
         ]
         cur.executemany(
             """
             INSERT INTO citizen_reports
-            (time_str, category, description, lat, lon, status, photo_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (time_str, category, description, lat, lon, status, photo_path, lake)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             seed_rows,
         )
@@ -156,7 +206,7 @@ def fetch_reports() -> pd.DataFrame:
     conn = sqlite3.connect(DB_PATH)
     df = pd.read_sql_query(
         """
-        SELECT id, time_str AS Time, category AS Category, description AS Description,
+        SELECT id, time_str AS Time, lake AS Lake, category AS Category, description AS Description,
                lat AS Lat, lon AS Lon, status AS Status, photo_path AS Photo
         FROM citizen_reports
         ORDER BY id DESC
@@ -167,17 +217,17 @@ def fetch_reports() -> pd.DataFrame:
     return df
 
 
-def insert_report(category: str, description: str, lat: float, lon: float, status: str, photo_path: str):
+def insert_report(lake_name: str, category: str, description: str, lat: float, lon: float, status: str, photo_path: str):
     time_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         """
         INSERT INTO citizen_reports
-        (time_str, category, description, lat, lon, status, photo_path)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        (time_str, category, description, lat, lon, status, photo_path, lake)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (time_str, category, description, lat, lon, status, photo_path),
+        (time_str, category, description, lat, lon, status, photo_path, lake_name),
     )
     conn.commit()
     conn.close()
@@ -212,7 +262,7 @@ def build_esp32_telemetry(profile: str, sensor_offset: float):
 
 
 init_db()
-reports_df = fetch_reports()
+all_reports_df = fetch_reports()
 
 # --- SIDEBAR: MULTI-LAKE SWITCHER & CONTROLS ---
 st.sidebar.header("Lake Registry & Controls")
@@ -222,6 +272,11 @@ selected_lake_label = st.sidebar.selectbox(
     index=0,
 )
 lake = LAKES[selected_lake_label]
+
+# Only reports that belong to the selected lake are used anywhere below
+# (map pins, report log, KPI card, citizen-report risk C and the CSV export).
+reports_df = all_reports_df[all_reports_df["Lake"] == lake["short_name"]].reset_index(drop=True)
+hidden_reports_count = len(all_reports_df) - len(reports_df)
 
 st.sidebar.caption(f"**Zone:** {lake['zone']}")
 st.sidebar.divider()
@@ -269,9 +324,18 @@ w_score = st.sidebar.slider("IoT Water-Level Anomaly Risk (W)", 0, 100, default_
 
 verified_count = int((reports_df["Status"] == "Verified").sum())
 unverified_count = int((reports_df["Status"] == "Pending Review").sum())
-c_score = min(100, int(100 * (verified_count + 0.25 * unverified_count) / 4))
+weighted_reports = verified_count + PENDING_WEIGHT * unverified_count
+c_score = min(100, int(100 * weighted_reports / REPORT_SATURATION))
 
-risk_score = round(0.30 * s_score + 0.25 * t_score + 0.20 * w_score + 0.25 * c_score)
+# Exact contribution (in risk points) of each component to the overall score.
+risk_components = [
+    ("Satellite water-spread loss (S)", s_score, RISK_WEIGHTS["S"]),
+    ("IoT turbidity (T)", t_score, RISK_WEIGHTS["T"]),
+    ("IoT water-level anomaly (W)", w_score, RISK_WEIGHTS["W"]),
+    ("Citizen reports (C)", c_score, RISK_WEIGHTS["C"]),
+]
+risk_raw = sum(score * weight for _, score, weight in risk_components)
+risk_score = round(risk_raw)
 health_score = 100 - risk_score
 
 if risk_score <= 25:
@@ -291,7 +355,21 @@ col1, col2, col3, col4 = st.columns(4)
 col1.metric("Overall Risk Score (R)", f"{risk_score} / 100", risk_label)
 col2.metric("Lake Health Score", f"{health_score} / 100")
 col3.metric("Water Spread (NDWI)", f"{current_ha:.2f} ha", kpi_delta)
-col4.metric("Active Citizen Reports", len(reports_df))
+col4.metric(f"Citizen Reports ({lake['short_name']})", len(reports_df))
+
+# --- RISK SCORE BREAKDOWN ---
+breakdown_df = pd.DataFrame(
+    [
+        {
+            "Component": name,
+            "Score (0-100)": score,
+            "Weight": f"{weight * 100:.0f}%",
+            "Contribution (pts)": round(score * weight, 1),
+        }
+        for name, score, weight in risk_components
+    ]
+)
+top_name, top_score, top_weight = max(risk_components, key=lambda item: item[1] * item[2])
 
 # --- MUNICIPAL ACTION & ALERT ENGINE ---
 if risk_score > 60:
@@ -429,6 +507,31 @@ st.download_button(
     mime="text/csv",
 )
 
+with st.expander("How is the Overall Risk Score calculated?", expanded=True):
+    st.latex(r"R = 0.30\,S + 0.25\,T + 0.20\,W + 0.25\,C \qquad \text{Health} = 100 - R")
+    bd_left, bd_right = st.columns([3, 2])
+    with bd_left:
+        st.dataframe(breakdown_df, hide_index=True, use_container_width=True)
+        st.caption(
+            f"Sum of contributions = {risk_raw:.1f}, rounded to **R = {risk_score}**. "
+            f"Lake Health = 100 - {risk_score} = **{health_score}**."
+        )
+    with bd_right:
+        st.bar_chart(breakdown_df.set_index("Component")["Contribution (pts)"])
+    st.markdown(
+        f"**Largest driver:** {top_name}, adding **{top_score * top_weight:.1f}** of the "
+        f"{risk_raw:.1f} risk points."
+    )
+    st.caption(
+        "**S** starts from the Sentinel-2 water-spread loss versus the peak year (loss % x 4, capped at 100), "
+        "and **T** and **W** start from the digital-twin IoT scenario. All three can be adjusted with the sidebar "
+        "sliders, and the sliders' current values are what is used above. "
+        f"**C** is computed from this lake's citizen reports: a verified report counts as 1 and a pending "
+        f"report as {PENDING_WEIGHT}, and a weighted total of {REPORT_SATURATION} gives C = 100. "
+        f"For {lake['short_name']}: {verified_count} verified + {unverified_count} pending "
+        f"= {weighted_reports:g} weighted, so C = {c_score}."
+    )
+
 st.divider()
 
 tab1, tab2, tab3 = st.tabs([
@@ -540,19 +643,36 @@ with tab1:
             uploaded_photo = st.file_uploader("Attach Field Photo (Optional)", type=["png", "jpg", "jpeg"])
             submitted = st.form_submit_button("Submit Geo-Tagged Report")
             if submitted:
-                saved_photo_rel = ""
-                if uploaded_photo is not None:
-                    safe_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uploaded_photo.name}"
-                    abs_photo = os.path.join(PHOTOS_DIR, safe_name)
-                    with open(abs_photo, "wb") as f:
-                        f.write(uploaded_photo.getbuffer())
-                    saved_photo_rel = os.path.join("report_photos", safe_name)
+                max_distance_m = lake["radius"] * MAX_REPORT_DISTANCE_FACTOR
+                report_distance_m = distance_m(float(lat), float(lon), lake["coords"][0], lake["coords"][1])
+                if report_distance_m > max_distance_m:
+                    st.error(
+                        f"This location is {report_distance_m / 1000:.1f} km from {lake['short_name']}. "
+                        f"Reports for this lake must be within {max_distance_m / 1000:.1f} km of it. "
+                        "Pick the correct lake in the sidebar, or fix the coordinates."
+                    )
+                else:
+                    saved_photo_rel = ""
+                    if uploaded_photo is not None:
+                        safe_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uploaded_photo.name}"
+                        abs_photo = os.path.join(PHOTOS_DIR, safe_name)
+                        with open(abs_photo, "wb") as f:
+                            f.write(uploaded_photo.getbuffer())
+                        saved_photo_rel = os.path.join("report_photos", safe_name)
 
-                insert_report(cat, desc, float(lat), float(lon), status, saved_photo_rel)
-                st.rerun()
+                    insert_report(lake["short_name"], cat, desc, float(lat), float(lon), status, saved_photo_rel)
+                    st.rerun()
 
-    st.subheader("Citizen Report Log (Persisted in SQLite)")
-    st.dataframe(reports_df, use_container_width=True)
+    st.subheader(f"Citizen Report Log: {lake['short_name']} (Persisted in SQLite)")
+    if reports_df.empty:
+        st.info(f"No citizen reports have been submitted for {lake['short_name']} yet.")
+    else:
+        st.dataframe(reports_df.drop(columns=["Lake"]), use_container_width=True)
+    if hidden_reports_count:
+        st.caption(
+            f"{hidden_reports_count} report(s) belonging to other lakes are hidden. "
+            "Select another lake in the sidebar to see them."
+        )
 
     recent_with_photo = reports_df[reports_df["Photo"].astype(str).str.len() > 0]
     if not recent_with_photo.empty:
