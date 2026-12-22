@@ -3,3 +3,4 @@ streamlit-folium
 folium
 pandas
 numpy
+requests
