@@ -6,6 +6,7 @@ from datetime import datetime
 import folium
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_folium import st_folium
@@ -13,8 +14,6 @@ from streamlit_folium import st_folium
 st.set_page_config(page_title="JalDrishti - Urban Lake Monitor", layout="wide")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SATELLITE_CSV = os.path.join(BASE_DIR, "sentinel2_durgam_cheruvu.csv")
-NDWI_IMG = os.path.join(BASE_DIR, "durgam_ndwi.png")
 BOUNDARY_FILES = {
     "Durgam Cheruvu": os.path.join(BASE_DIR, "durgam_boundary.geojson"),
     "Hussain Sagar": os.path.join(BASE_DIR, "hussain_sagar_boundary.geojson"),
@@ -46,7 +45,8 @@ LAKES = {
         "zone": "GHMC West Zone (Serilingampally)",
         "agency": "GHMC Lake Protection Force",
         "data_mode": "Real Sentinel-2 NDWI + Digital Twin IoT + SQLite",
-        "use_real_csv": True,
+        "sat_csv": "sentinel2_durgam_cheruvu.csv",
+        "ndwi_img": "durgam_ndwi.png",
         "peak_area_ha": 29.94,
         "current_area_ha": 24.40,
         "default_t": 18,
@@ -70,7 +70,8 @@ LAKES = {
         "zone": "GHMC Central Zone (Khairatabad / Tank Bund)",
         "agency": "HMDA / GHMC Lake Division",
         "data_mode": "Scalability Demo Node (Historical Baseline + Digital Twin IoT)",
-        "use_real_csv": False,
+        "sat_csv": "sentinel2_hussain_sagar.csv",
+        "ndwi_img": "hussain_sagar_ndwi.png",
         "peak_area_ha": 440.00,
         "current_area_ha": 398.20,
         "default_t": 54,
@@ -94,7 +95,8 @@ LAKES = {
         "zone": "HMWSSB / Gandipet Catchment",
         "agency": "HMWSSB Catchment Protection Cell",
         "data_mode": "Scalability Demo Node (Catchment Baseline + Digital Twin IoT)",
-        "use_real_csv": False,
+        "sat_csv": "sentinel2_osman_sagar.csv",
+        "ndwi_img": "osman_sagar_ndwi.png",
         "peak_area_ha": 2478.60,
         "current_area_ha": 2290.50,
         "default_t": 22,
@@ -261,6 +263,113 @@ def build_esp32_telemetry(profile: str, sensor_offset: float):
     )
 
 
+def _secret(name: str) -> str:
+    """Read a setting from Streamlit secrets or an environment variable ('' if missing)."""
+    try:
+        value = st.secrets.get(name, "")
+    except Exception:
+        value = ""
+    return str(value or os.environ.get(name, "")).strip()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def fetch_thingspeak(channel_id: str, read_key: str, results: int = 60):
+    """Latest readings from the ThingSpeak channel the ESP32 (Wokwi) writes to.
+
+    Returns (DataFrame, error_message). Field 1 = water level (m), field 2 = turbidity (NTU),
+    the 'status' value carries the lake name the ESP32 reports for.
+    """
+    url = f"https://api.thingspeak.com/channels/{channel_id}/feeds.json"
+    params = {"results": results}
+    if read_key:
+        params["api_key"] = read_key
+    try:
+        response = requests.get(url, params=params, timeout=8)
+        if response.status_code == 400:
+            return None, "ThingSpeak rejected the request (400). Check the channel ID."
+        if response.status_code == 404:
+            return None, "ThingSpeak channel not found (404). Check the channel ID, and the read key if the channel is private."
+        response.raise_for_status()
+        feeds = response.json().get("feeds", [])
+    except requests.RequestException as error:
+        return None, f"Could not reach ThingSpeak: {error}"
+    except ValueError:
+        return None, "ThingSpeak returned an unreadable response."
+
+    if not feeds:
+        return pd.DataFrame(), None
+    df = pd.DataFrame(feeds)
+    out = pd.DataFrame(
+        {
+            "Time_UTC": pd.to_datetime(df["created_at"], utc=True),
+            "Water_Level_m": pd.to_numeric(df.get("field1"), errors="coerce"),
+            "Turbidity_NTU": pd.to_numeric(df.get("field2"), errors="coerce"),
+            "Lake": df.get("status", pd.Series([""] * len(df))).fillna("").astype(str).str.strip(),
+        }
+    )
+    return out.dropna(subset=["Water_Level_m", "Turbidity_NTU"]).reset_index(drop=True), None
+
+
+@st.fragment(run_every="15s")
+def live_esp32_panel(lake_name: str):
+    """Self-refreshing panel showing the latest Wokwi / ESP32 readings for the selected lake."""
+    channel_id = _secret("THINGSPEAK_CHANNEL_ID")
+    read_key = _secret("THINGSPEAK_READ_KEY")
+    st.subheader(f"Live ESP32 Feed (Wokwi simulation via ThingSpeak) — {lake_name}")
+
+    if not channel_id:
+        st.info(
+            "Live feed not connected yet. Add `THINGSPEAK_CHANNEL_ID` (and `THINGSPEAK_READ_KEY` for a "
+            "private channel) to the app's Secrets to show readings from the Wokwi ESP32 here."
+        )
+        return
+
+    df, error = fetch_thingspeak(channel_id, read_key)
+    if error:
+        st.warning(error)
+        return
+    if df.empty:
+        st.info("Connected to ThingSpeak, but no readings have arrived yet. Start the Wokwi simulation.")
+        return
+
+    lake_df = df[df["Lake"].str.lower() == lake_name.lower()]
+    if lake_df.empty:
+        seen = ", ".join(sorted({x for x in df["Lake"] if x})) or "none"
+        st.info(
+            f"No live readings tagged for {lake_name}. Lakes seen on this channel: {seen}. "
+            "Set `LAKE_NAME` in the Wokwi sketch to this lake's name."
+        )
+        return
+
+    latest = lake_df.iloc[-1]
+    age_s = (pd.Timestamp.now(tz="UTC") - latest["Time_UTC"]).total_seconds()
+    ist_time = latest["Time_UTC"].tz_convert("Asia/Kolkata").strftime("%d %b %Y, %H:%M:%S IST")
+    fresh = age_s <= 120
+    if fresh:
+        st.success(f"LIVE: last reading {int(age_s)} s ago ({ist_time}). Source: Wokwi simulation, not a field sensor.")
+    else:
+        mins = int(age_s // 60)
+        age_text = f"{mins} min" if mins < 120 else f"{mins // 60} h"
+        st.warning(
+            f"STALE: last reading was {age_text} ago ({ist_time}). The Wokwi simulation is probably not "
+            "running. Showing the last stored values."
+        )
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Water Level (live)", f"{latest['Water_Level_m']:.2f} m")
+    m2.metric("Turbidity (live)", f"{latest['Turbidity_NTU']:.1f} NTU")
+    m3.metric("Readings stored", len(lake_df))
+
+    chart_df = lake_df.set_index(lake_df["Time_UTC"].dt.tz_convert("Asia/Kolkata").dt.tz_localize(None))
+    c1, c2 = st.columns(2)
+    with c1:
+        st.write("**Live Water Level (m)**")
+        st.line_chart(chart_df["Water_Level_m"])
+    with c2:
+        st.write("**Live Turbidity (NTU)**")
+        st.line_chart(chart_df["Turbidity_NTU"])
+
+
 init_db()
 all_reports_df = fetch_reports()
 
@@ -287,10 +396,14 @@ scenario = st.sidebar.selectbox(
     ["Normal Baseline", "Moderate Turbidity Spike", "Critical Encroachment & Pollution Alert"],
 )
 
-# Load real Sentinel-2 CSV for Durgam Cheruvu, or baseline data for expansion demo lakes
-has_real_satellite = lake["use_real_csv"] and os.path.exists(SATELLITE_CSV)
+# A lake runs on real Sentinel-2 data as soon as its CSV exists in the repository
+# (create it with fetch_sentinel2.py). Otherwise it shows a clearly labelled illustrative baseline.
+sat_csv_path = os.path.join(BASE_DIR, lake["sat_csv"])
+ndwi_img_path = os.path.join(BASE_DIR, lake["ndwi_img"])
+has_real_satellite = os.path.exists(sat_csv_path)
+data_mode = "Real Sentinel-2 NDWI + Digital Twin IoT + SQLite" if has_real_satellite else lake["data_mode"]
 if has_real_satellite:
-    sat_df = pd.read_csv(SATELLITE_CSV)
+    sat_df = pd.read_csv(sat_csv_path)
     current_row = sat_df.iloc[-1]
     peak_ha = float(sat_df["Water_Spread_Ha"].max())
     current_ha = float(current_row["Water_Spread_Ha"])
@@ -349,7 +462,7 @@ else:
 
 # --- HEADER & KPI CARDS ---
 st.title("JalDrishti: Smart Urban Lake Monitoring System")
-st.caption(f"Active Lake: {lake['short_name']}, Hyderabad | {lake['zone']} | {lake['data_mode']}")
+st.caption(f"Active Lake: {lake['short_name']}, Hyderabad | {lake['zone']} | {data_mode}")
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Overall Risk Score (R)", f"{risk_score} / 100", risk_label)
@@ -688,8 +801,13 @@ with tab2:
     st.subheader(f"Multi-Temporal Water-Spread Area — {lake['short_name']}")
     st.caption(
         r"Formula: $\text{NDWI} = \frac{\text{Band 3 (Green)} - \text{Band 8 (NIR)}}{\text{Band 3 (Green)} + \text{Band 8 (NIR)}}$ | "
-        f"Latest Scene: {current_date} | Mode: {lake['data_mode']}"
+        f"Latest Scene: {current_date} | Mode: {data_mode}"
     )
+    if not has_real_satellite:
+        st.warning(
+            f"**Illustrative baseline, not measured data.** The water-spread values for "
+            f"{lake['short_name']} below are placeholders, not Sentinel-2 measurements."
+        )
 
     chart_col, img_col = st.columns([3, 2])
     with chart_col:
@@ -699,24 +817,35 @@ with tab2:
             use_container_width=True,
         )
     with img_col:
-        if lake["use_real_csv"] and os.path.exists(NDWI_IMG):
-            st.image(NDWI_IMG, caption=f"Real Sentinel-2 NDWI Raster ({current_date})", use_container_width=True)
-        elif not lake["use_real_csv"]:
-            st.info(
-                f"**Scalability Demo Node ({lake['short_name']}):**\n\n"
-                "To onboard live Sentinel-2 raster imagery for this lake in production, "
-                "plug its boundary GeoJSON into `fetch_sentinel2.py` and schedule the STAC query."
-            )
+        if has_real_satellite and os.path.exists(ndwi_img_path):
+            st.image(ndwi_img_path, caption=f"Real Sentinel-2 NDWI Raster ({current_date})", use_container_width=True)
+        elif has_real_satellite:
+            st.warning(f"Preview image `{lake['ndwi_img']}` is missing from the repository.")
         else:
-            st.warning("Run `python fetch_sentinel2.py` to generate `durgam_ndwi.png`.")
+            boundary_name = os.path.basename(BOUNDARY_FILES.get(lake["short_name"], "<boundary>.geojson"))
+            st.info(
+                f"**Real Sentinel-2 data not loaded yet for {lake['short_name']}.**\n\n"
+                "Generate it once on your computer, then commit the two output files:\n\n"
+                f"`python fetch_sentinel2.py --boundary {boundary_name} --slug "
+                f"{lake['short_name'].lower().replace(' ', '_')} --out-csv {lake['sat_csv']} "
+                f"--out-png {lake['ndwi_img']}`"
+            )
 
-    st.info(
-        f"Active water-spread tracking for **{lake['short_name']}** ({lake['zone']}). "
-        "Durgam Cheruvu runs on live cropped 10 m Sentinel-2 Level-2A B03 (Green) and B08 (NIR) pixels."
-    )
+    if has_real_satellite:
+        st.info(
+            f"Water-spread tracking for **{lake['short_name']}** ({lake['zone']}) uses real 10 m Sentinel-2 "
+            "Level-2A B03 (Green) and B08 (NIR) pixels measured inside the mapped lake boundary."
+        )
+    else:
+        st.info(
+            f"Water-spread tracking for **{lake['short_name']}** ({lake['zone']}) is currently an "
+            "illustrative baseline. Add its Sentinel-2 CSV to switch to measured values."
+        )
 
 with tab3:
-    st.subheader(f"Digital Twin ESP32 Node — {lake['short_name']} (JSN-SR04T & SEN0189)")
+    live_esp32_panel(lake["short_name"])
+    st.divider()
+    st.subheader(f"Digital Twin ESP32 Node (simulated model) — {lake['short_name']} (JSN-SR04T & SEN0189)")
     st.caption("Hardware-free digital twin modeling ultrasonic water level (JSN-SR04T) and analog optical turbidity (SEN0189)")
 
     iot_c1, iot_c2 = st.columns(2)
