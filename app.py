@@ -280,7 +280,8 @@ def fetch_thingspeak(channel_id: str, read_key: str, results: int = 60):
     the 'status' value carries the lake name the ESP32 reports for.
     """
     url = f"https://api.thingspeak.com/channels/{channel_id}/feeds.json"
-    params = {"results": results}
+    # status=true is required, otherwise ThingSpeak leaves the lake name (status) out of the feed.
+    params = {"results": results, "status": "true"}
     if read_key:
         params["api_key"] = read_key
     try:
